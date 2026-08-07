@@ -1,6 +1,7 @@
 package builtins
 
 import (
+	"archive/zip"
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"math"
 	"math/rand"
 	"net/url"
@@ -953,6 +955,128 @@ func RegisterBuiltins(interp *interpreter.Interpreter) {
 		},
 	})
 
+	interp.Builtins["json_stream_parse"] = value.FunctionVal(&value.Function{
+		Name:   "json_stream_parse",
+		Native: true,
+		Fn: func(interp interface{}, args []value.Value) value.Value {
+			if len(args) == 0 {
+				return value.List([]value.Value{})
+			}
+			reader := strings.NewReader(args[0].ToString())
+			decoder := json.NewDecoder(reader)
+			var items []value.Value
+			for {
+				var item interface{}
+				if err := decoder.Decode(&item); err != nil {
+					if err == io.EOF {
+						break
+					}
+					panic(fmt.Errorf("JSON stream parse error: %v", err))
+				}
+				items = append(items, jsonToValue(item))
+			}
+			return value.List(items)
+		},
+	})
+
+	interp.Builtins["json_stream"] = interp.Builtins["json_stream_parse"]
+
+	interp.Builtins["import"] = value.FunctionVal(&value.Function{
+		Name:   "import",
+		Native: true,
+		Fn: func(interp interface{}, args []value.Value) value.Value {
+			if len(args) == 0 {
+				panic(fmt.Errorf("import(path) requires path"))
+			}
+			return importModule(interp.(*interpreter.Interpreter), args[0].ToString(), false)
+		},
+	})
+
+	interp.Builtins["import_pkg"] = value.FunctionVal(&value.Function{
+		Name:   "import_pkg",
+		Native: true,
+		Fn: func(interp interface{}, args []value.Value) value.Value {
+			if len(args) == 0 {
+				panic(fmt.Errorf("import_pkg(name) requires package name"))
+			}
+			return importModule(interp.(*interpreter.Interpreter), args[0].ToString(), true)
+		},
+	})
+
+	interp.Builtins["db_open"] = value.FunctionVal(&value.Function{
+		Name:   "db_open",
+		Native: true,
+		Fn: func(interp interface{}, args []value.Value) value.Value {
+			if len(args) == 0 {
+				panic(fmt.Errorf("db_open(path) requires path"))
+			}
+			conn, err := NewDBConnection(args[0].ToString())
+			if err != nil {
+				panic(fmt.Errorf("db_open failed: %v", err))
+			}
+			return value.NativeObjectVal(conn)
+		},
+	})
+
+	interp.Builtins["db_connect"] = interp.Builtins["db_open"]
+
+	interp.Builtins["db_query"] = value.FunctionVal(&value.Function{
+		Name:   "db_query",
+		Native: true,
+		Fn: func(interp interface{}, args []value.Value) value.Value {
+			if len(args) < 2 {
+				panic(fmt.Errorf("db_query(conn, sql[, params]) requires connection and SQL"))
+			}
+			connVal := args[0]
+			if !connVal.IsNative() || connVal.Native == nil {
+				panic(fmt.Errorf("db_query requires a DB connection object"))
+			}
+			conn, ok := connVal.Native.(*DBConnection)
+			if !ok {
+				panic(fmt.Errorf("db_query requires a DBConnection object"))
+			}
+			return conn.query(args[1].ToString())
+		},
+	})
+
+	interp.Builtins["db_exec"] = value.FunctionVal(&value.Function{
+		Name:   "db_exec",
+		Native: true,
+		Fn: func(interp interface{}, args []value.Value) value.Value {
+			if len(args) < 2 {
+				panic(fmt.Errorf("db_exec(conn, sql[, params]) requires connection and SQL"))
+			}
+			connVal := args[0]
+			if !connVal.IsNative() || connVal.Native == nil {
+				panic(fmt.Errorf("db_exec requires a DB connection object"))
+			}
+			conn, ok := connVal.Native.(*DBConnection)
+			if !ok {
+				panic(fmt.Errorf("db_exec requires a DBConnection object"))
+			}
+			return conn.exec(args[1].ToString())
+		},
+	})
+
+	interp.Builtins["db_close"] = value.FunctionVal(&value.Function{
+		Name:   "db_close",
+		Native: true,
+		Fn: func(interp interface{}, args []value.Value) value.Value {
+			if len(args) == 0 {
+				panic(fmt.Errorf("db_close(conn) requires connection"))
+			}
+			connVal := args[0]
+			if !connVal.IsNative() || connVal.Native == nil {
+				panic(fmt.Errorf("db_close requires a DB connection object"))
+			}
+			conn, ok := connVal.Native.(*DBConnection)
+			if !ok {
+				panic(fmt.Errorf("db_close requires a DBConnection object"))
+			}
+			return conn.close()
+		},
+	})
+
 	// ====== 编码 ======
 	interp.Builtins["base64_encode"] = value.FunctionVal(&value.Function{
 		Name:   "base64_encode",
@@ -1543,9 +1667,9 @@ func RegisterBuiltins(interp *interpreter.Interpreter) {
 		Native: true,
 		Fn: func(interp interface{}, args []value.Value) value.Value {
 			if len(args) == 0 {
-				return value.Bool(false)
+				panic(fmt.Errorf("zip_folder(path[, level, remove]) requires path"))
 			}
-			path := args[0].ToString()
+			source := args[0].ToString()
 			level := 5
 			if len(args) > 1 {
 				level = int(args[1].ToInt())
@@ -1554,17 +1678,11 @@ func RegisterBuiltins(interp *interpreter.Interpreter) {
 			if len(args) > 2 {
 				remove = args[2].ToBool()
 			}
-			// 简单实现：只做 zip（不依赖外部库）
-			zipPath := path + ".zip"
-			file, err := os.Create(zipPath)
-			if err != nil {
-				return value.Bool(false)
+			zipPath := source + ".zip"
+			if err := zipFolder(source, zipPath, level, remove); err != nil {
+				panic(fmt.Errorf("zip_folder failed: %v", err))
 			}
-			defer file.Close()
-			// 由于没有 zip 库，这里只返回 false
-			_ = level
-			_ = remove
-			return value.Bool(false)
+			return value.Bool(true)
 		},
 	})
 }
@@ -1573,6 +1691,524 @@ func RegisterBuiltins(interp *interpreter.Interpreter) {
 
 func GetPlatform() string {
 	return "Go"
+}
+
+type DBConnection struct {
+	Path   string
+	Tables map[string][]map[string]value.Value
+	open   bool
+}
+
+func NewDBConnection(path string) (*DBConnection, error) {
+	db := &DBConnection{
+		Path:   path,
+		Tables: make(map[string][]map[string]value.Value),
+		open:   true,
+	}
+	if _, err := os.Stat(path); err == nil {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		var raw map[string][]map[string]interface{}
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, err
+		}
+		for table, rows := range raw {
+			for _, row := range rows {
+				record := make(map[string]value.Value)
+				for key, val := range row {
+					record[key] = jsonToValue(val)
+				}
+				db.Tables[table] = append(db.Tables[table], record)
+			}
+		}
+	}
+	return db, nil
+}
+
+func (d *DBConnection) GetAttr(interp interface{}, name string) value.Value {
+	switch name {
+	case "path":
+		return value.String(d.Path)
+	case "query":
+		return value.FunctionVal(&value.Function{
+			Name:   "query",
+			Native: true,
+			Fn: func(interp interface{}, args []value.Value) value.Value {
+				if len(args) == 0 {
+					panic(fmt.Errorf("query(sql) requires SQL"))
+				}
+				return d.query(args[0].ToString())
+			},
+		})
+	case "exec":
+		return value.FunctionVal(&value.Function{
+			Name:   "exec",
+			Native: true,
+			Fn: func(interp interface{}, args []value.Value) value.Value {
+				if len(args) == 0 {
+					panic(fmt.Errorf("exec(sql) requires SQL"))
+				}
+				return d.exec(args[0].ToString())
+			},
+		})
+	case "close":
+		return value.FunctionVal(&value.Function{
+			Name:   "close",
+			Native: true,
+			Fn: func(interp interface{}, args []value.Value) value.Value {
+				return d.close()
+			},
+		})
+	default:
+		panic(fmt.Errorf("DBConnection has no attribute '%s'", name))
+	}
+}
+
+func (d *DBConnection) SetAttr(interp interface{}, name string, val value.Value) {
+	panic(fmt.Errorf("DBConnection is read-only"))
+}
+
+func (d *DBConnection) Repr() string {
+	return fmt.Sprintf("<DBConnection %s>", d.Path)
+}
+
+func (d *DBConnection) persist() error {
+	raw := make(map[string][]map[string]interface{})
+	for table, rows := range d.Tables {
+		for _, row := range rows {
+			record := make(map[string]interface{})
+			for key, cell := range row {
+				record[key] = jsonValue(cell)
+			}
+			raw[table] = append(raw[table], record)
+		}
+	}
+	data, err := json.MarshalIndent(raw, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(d.Path, data, 0644)
+}
+
+func (d *DBConnection) query(sqlText string) value.Value {
+	query := strings.TrimSpace(sqlText)
+	upper := strings.ToUpper(query)
+	if strings.HasPrefix(upper, "SELECT * FROM ") {
+		body := strings.TrimSpace(query[len("SELECT * FROM "):])
+		table := body
+		var filter map[string]value.Value
+		if idx := strings.Index(strings.ToUpper(body), " WHERE "); idx >= 0 {
+			table = strings.TrimSpace(body[:idx])
+			filter = parseSimpleFilter(body[idx+7:])
+		}
+		return d.selectRows(table, filter)
+	}
+	if upper == "SHOW TABLES" {
+		result := make([]value.Value, 0, len(d.Tables))
+		for table := range d.Tables {
+			result = append(result, value.String(table))
+		}
+		return value.List(result)
+	}
+	panic(fmt.Errorf("unsupported query: %s", sqlText))
+}
+
+func (d *DBConnection) exec(sqlText string) value.Value {
+	query := strings.TrimSpace(sqlText)
+	upper := strings.ToUpper(query)
+	if strings.HasPrefix(upper, "CREATE TABLE ") {
+		table := strings.TrimSpace(query[len("CREATE TABLE "):])
+		if table == "" {
+			panic(fmt.Errorf("CREATE TABLE requires table name"))
+		}
+		if _, ok := d.Tables[table]; !ok {
+			d.Tables[table] = nil
+		}
+		if err := d.persist(); err != nil {
+			panic(fmt.Errorf("db exec failed: %v", err))
+		}
+		dict := &value.Dict{}
+		dict.Set(value.String("rows_affected"), value.Int(0))
+		return value.DictFromPairs(dict.Items)
+	}
+	if strings.HasPrefix(upper, "DROP TABLE ") {
+		table := strings.TrimSpace(query[len("DROP TABLE "):])
+		delete(d.Tables, table)
+		if err := d.persist(); err != nil {
+			panic(fmt.Errorf("db exec failed: %v", err))
+		}
+		dict := &value.Dict{}
+		dict.Set(value.String("rows_affected"), value.Int(0))
+		return value.DictFromPairs(dict.Items)
+	}
+	if strings.HasPrefix(upper, "INSERT INTO ") {
+		parts := strings.SplitN(query[len("INSERT INTO "):], " VALUES ", 2)
+		if len(parts) != 2 {
+			panic(fmt.Errorf("INSERT INTO must use VALUES with a JSON object"))
+		}
+		table := strings.TrimSpace(parts[0])
+		content := strings.TrimSpace(parts[1])
+		row := parseJSONObject(content)
+		d.Tables[table] = append(d.Tables[table], row)
+		if err := d.persist(); err != nil {
+			panic(fmt.Errorf("db exec failed: %v", err))
+		}
+		dict := &value.Dict{}
+		dict.Set(value.String("rows_affected"), value.Int(1))
+		return value.DictFromPairs(dict.Items)
+	}
+	if strings.HasPrefix(upper, "DELETE FROM ") {
+		body := strings.TrimSpace(query[len("DELETE FROM "):])
+		parts := strings.SplitN(body, " WHERE ", 2)
+		table := strings.TrimSpace(parts[0])
+		filter := map[string]value.Value{}
+		if len(parts) == 2 {
+			filter = parseSimpleFilter(parts[1])
+		}
+		removed := d.deleteRows(table, filter)
+		if err := d.persist(); err != nil {
+			panic(fmt.Errorf("db exec failed: %v", err))
+		}
+		dict := &value.Dict{}
+		dict.Set(value.String("rows_affected"), value.Int(int64(removed)))
+		return value.DictFromPairs(dict.Items)
+	}
+	panic(fmt.Errorf("unsupported exec: %s", sqlText))
+}
+
+func (d *DBConnection) close() value.Value {
+	if d.open {
+		d.open = false
+	}
+	return value.Null()
+}
+
+func (d *DBConnection) selectRows(table string, filter map[string]value.Value) value.Value {
+	rows := make([]value.Value, 0)
+	for _, record := range d.Tables[table] {
+		if matchesFilter(record, filter) {
+			dict := &value.Dict{}
+			for key, val := range record {
+				dict.Set(value.String(key), val)
+			}
+			rows = append(rows, value.DictFromPairs(dict.Items))
+		}
+	}
+	return value.List(rows)
+}
+
+func (d *DBConnection) deleteRows(table string, filter map[string]value.Value) int {
+	rows := d.Tables[table]
+	kept := make([]map[string]value.Value, 0, len(rows))
+	removed := 0
+	for _, record := range rows {
+		if matchesFilter(record, filter) {
+			removed++
+			continue
+		}
+		kept = append(kept, record)
+	}
+	d.Tables[table] = kept
+	return removed
+}
+
+func sqlValue(v value.Value) interface{} {
+	switch v.Type {
+	case value.TNull:
+		return nil
+	case value.TBool:
+		return v.B
+	case value.TInt:
+		return v.I
+	case value.TFloat:
+		return v.F
+	case value.TString:
+		return v.S
+	case value.TList:
+		var items []interface{}
+		for _, item := range *v.List {
+			items = append(items, sqlValue(item))
+		}
+		return items
+	case value.TDict:
+		m := make(map[string]interface{})
+		for _, item := range v.Dict.Items {
+			m[item.Key.ToString()] = sqlValue(item.Value)
+		}
+		return m
+	default:
+		return v.ToString()
+	}
+}
+
+func parseSimpleFilter(text string) map[string]value.Value {
+	filter := make(map[string]value.Value)
+	parts := strings.Split(text, "=")
+	if len(parts) != 2 {
+		return filter
+	}
+	key := strings.TrimSpace(parts[0])
+	valueText := strings.TrimSpace(parts[1])
+	if strings.HasPrefix(valueText, "\"") && strings.HasSuffix(valueText, "\"") {
+		filter[key] = value.String(valueText[1 : len(valueText)-1])
+	} else if strings.HasPrefix(valueText, "'") && strings.HasSuffix(valueText, "'") {
+		filter[key] = value.String(valueText[1 : len(valueText)-1])
+	} else if strings.EqualFold(valueText, "true") {
+		filter[key] = value.Bool(true)
+	} else if strings.EqualFold(valueText, "false") {
+		filter[key] = value.Bool(false)
+	} else if valueText == "null" {
+		filter[key] = value.Null()
+	} else if n, err := strconv.ParseInt(valueText, 10, 64); err == nil {
+		filter[key] = value.Int(n)
+	} else if f, err := strconv.ParseFloat(valueText, 64); err == nil {
+		filter[key] = value.Float(f)
+	} else {
+		filter[key] = value.String(valueText)
+	}
+	return filter
+}
+
+func matchesFilter(record map[string]value.Value, filter map[string]value.Value) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	for key, want := range filter {
+		if got, ok := record[key]; !ok || !value.Equal(got, want) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseJSONObject(text string) map[string]value.Value {
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
+		panic(fmt.Errorf("invalid JSON object: %v", err))
+	}
+	result := make(map[string]value.Value)
+	for key, val := range parsed {
+		result[key] = jsonToValue(val)
+	}
+	return result
+}
+
+func jsonValue(v value.Value) interface{} {
+	switch v.Type {
+	case value.TNull:
+		return nil
+	case value.TBool:
+		return v.B
+	case value.TInt:
+		return v.I
+	case value.TFloat:
+		return v.F
+	case value.TString:
+		return v.S
+	case value.TList:
+		arr := make([]interface{}, len(*v.List))
+		for i, item := range *v.List {
+			arr[i] = jsonValue(item)
+		}
+		return arr
+	case value.TDict:
+		m := make(map[string]interface{})
+		for _, item := range v.Dict.Items {
+			m[item.Key.ToString()] = jsonValue(item.Value)
+		}
+		return m
+	default:
+		return v.ToString()
+	}
+}
+
+func zipFolder(source, destination string, level int, remove bool) error {
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(destination), 0755); err != nil {
+		return err
+	}
+	out, err := os.Create(destination)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	zw := zip.NewWriter(out)
+	defer zw.Close()
+	method := zip.Deflate
+	if level == 0 {
+		method = zip.Store
+	}
+	root := filepath.Dir(source)
+	if info.IsDir() {
+		root = filepath.Dir(source)
+	}
+	err = filepath.WalkDir(source, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == destination {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if rel == "." {
+				return nil
+			}
+			if !strings.HasSuffix(rel, "/") {
+				rel += "/"
+			}
+			head := &zip.FileHeader{Name: rel, Method: method}
+			head.SetMode(0755)
+			if _, err := zw.CreateHeader(head); err != nil {
+				return err
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		head, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		head.Name = rel
+		head.Method = method
+		writer, err := zw.CreateHeader(head)
+		if err != nil {
+			return err
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if _, err := io.Copy(writer, file); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if remove {
+		if err := os.RemoveAll(source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func importModule(interp *interpreter.Interpreter, target string, packageStyle bool) value.Value {
+	if target == "" {
+		return value.Null()
+	}
+	cwd, _ := os.Getwd()
+	resolved := target
+	if packageStyle {
+		if imported := interp.ImportedPackages[target]; imported {
+			return value.Null()
+		}
+		interp.ImportedPackages[target] = true
+		candidate, err := resolvePackagePath(target, cwd)
+		if err != nil {
+			panic(err)
+		}
+		resolved = candidate
+	} else {
+		candidate, err := resolveImportPath(target, cwd)
+		if err != nil {
+			panic(err)
+		}
+		resolved = candidate
+	}
+	absPath, err := filepath.Abs(resolved)
+	if err != nil {
+		panic(fmt.Errorf("import failed: %v", err))
+	}
+	if !packageStyle {
+		if interp.ImportedFiles[absPath] {
+			return value.Null()
+		}
+		interp.ImportedFiles[absPath] = true
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		panic(fmt.Errorf("import failed: %v", err))
+	}
+	if strings.HasSuffix(strings.ToLower(absPath), ".json") {
+		var parsed interface{}
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			panic(fmt.Errorf("import failed: %v", err))
+		}
+		return jsonToValue(parsed)
+	}
+	content := strings.TrimSpace(string(data))
+	if content == "" {
+		return value.Null()
+	}
+	if result, ok := tryEvalExpression(interp, content); ok {
+		return result
+	}
+	moduleScope := interpreter.NewScope(nil)
+	interp.RunLines(strings.Split(string(data), "\n"), moduleScope, 1)
+	dict := &value.Dict{}
+	for name, val := range moduleScope.Vars {
+		dict.Set(value.String(name), val)
+	}
+	return value.DictFromPairs(dict.Items)
+}
+
+func resolveImportPath(target, cwd string) (string, error) {
+	if filepath.IsAbs(target) {
+		if _, err := os.Stat(target); err == nil {
+			return target, nil
+		}
+	}
+	candidates := []string{target, target + ".ptc", target + ".json", filepath.Join(cwd, target), filepath.Join(cwd, target+".ptc"), filepath.Join(cwd, target+".json")}
+	for _, candidate := range candidates {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("import failed: module not found: %s", target)
+}
+
+func resolvePackagePath(target, cwd string) (string, error) {
+	candidates := []string{
+		target,
+		filepath.Join(cwd, target+".ptc"),
+		filepath.Join(cwd, "modules", target+".ptc"),
+		filepath.Join(cwd, "modules", target, "init.ptc"),
+		filepath.Join(cwd, target, "init.ptc"),
+	}
+	for _, candidate := range candidates {
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("import_pkg failed: module not found: %s", target)
+}
+
+func tryEvalExpression(interp *interpreter.Interpreter, src string) (result value.Value, ok bool) {
+	ok = true
+	defer func() {
+		if r := recover(); r != nil {
+			result = value.Null()
+			ok = false
+		}
+	}()
+	result = interp.EvalExpr(src, nil)
+	return result, ok
 }
 
 func jsonToValue(data interface{}) value.Value {

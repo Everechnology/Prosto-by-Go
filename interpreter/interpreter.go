@@ -2,11 +2,11 @@ package interpreter
 
 import (
 	"fmt"
-	"strings"
-	"sync"
+	"prosto/value"
 	"regexp"
 	"strconv"
-	"prosto/value"
+	"strings"
+	"sync"
 )
 
 type Interpreter struct {
@@ -17,6 +17,7 @@ type Interpreter struct {
 	ImportedFiles    map[string]bool
 	ImportedPackages map[string]bool
 	CallStack        []CallFrame
+	CurrentLine      int
 	Mutex            sync.RWMutex
 }
 
@@ -110,16 +111,16 @@ func (i *Interpreter) GetAttr(obj value.Value, name string) value.Value {
 					Name:   name,
 					Params: fn.Params,
 					Native: fn.Native,
-						Fn: func(interp interface{}, args []value.Value) value.Value {
-							i := interp.(*Interpreter)
-							all := []value.Value{obj}
-							all = append(all, args...)
-							return i.CallValue(value.FunctionVal(fn), all, nil)
-						},
-					})
-				}
+					Fn: func(interp interface{}, args []value.Value) value.Value {
+						i := interp.(*Interpreter)
+						all := []value.Value{obj}
+						all = append(all, args...)
+						return i.CallValue(value.FunctionVal(fn), all, nil)
+					},
+				})
 			}
 		}
+	}
 
 	if obj.IsNative() && obj.Native != nil {
 		return obj.Native.GetAttr(i, name)
@@ -279,7 +280,8 @@ func (i *Interpreter) CallValue(callee value.Value, args []value.Value, scope *S
 				child.Vars[param] = args[idx]
 			}
 		}
-		i.CallStack = append(i.CallStack, CallFrame{Name: fn.Name, Line: 0})
+		frameLine := i.CurrentLine
+		i.CallStack = append(i.CallStack, CallFrame{Name: fn.Name, Line: frameLine})
 		defer func() {
 			if len(i.CallStack) > 0 {
 				i.CallStack = i.CallStack[:len(i.CallStack)-1]
@@ -343,7 +345,8 @@ func TransformArrow(expr string) string {
 
 func (i *Interpreter) RunLines(lines []string, scope *Scope, baseLine int) {
 	var inMultilineComment bool
-	for _, line := range lines {
+	for idx, line := range lines {
+		i.CurrentLine = baseLine + idx
 		line = strings.TrimRight(line, "\n")
 		stripped := strings.TrimSpace(line)
 
@@ -373,7 +376,25 @@ func (i *Interpreter) RunLines(lines []string, scope *Scope, baseLine int) {
 			panic(BreakSignal{})
 		case stripped == "continue":
 			panic(ContinueSignal{})
+		case strings.HasPrefix(stripped, "import "):
+			target := strings.TrimSpace(strings.TrimPrefix(stripped, "import "))
+			if len(target) >= 2 && ((target[0] == '"' && target[len(target)-1] == '"') || (target[0] == '\'' && target[len(target)-1] == '\'')) {
+				target = target[1 : len(target)-1]
+			}
+			quoted := strconv.Quote(target)
+			i.EvalExpr("import("+quoted+")", scope)
+			continue
+		case strings.HasPrefix(stripped, "import_pkg "):
+			target := strings.TrimSpace(strings.TrimPrefix(stripped, "import_pkg "))
+			if len(target) >= 2 && ((target[0] == '"' && target[len(target)-1] == '"') || (target[0] == '\'' && target[len(target)-1] == '\'')) {
+				target = target[1 : len(target)-1]
+			}
+			quoted := strconv.Quote(target)
+			i.EvalExpr("import_pkg("+quoted+")", scope)
+			continue
 		}
+
+		i.EvalExpr(stripped, scope)
 	}
 }
 
