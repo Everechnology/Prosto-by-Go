@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"strings"
 
 	"prosto/builtins"
@@ -19,6 +20,13 @@ func main() {
 	builtins.RegisterBuiltins(interp)
 	builtins.RegisterHTTP(interp)
 	runtime.RegisterRuntime(interp)
+
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Print(formatError(interp, r))
+			os.Exit(1)
+		}
+	}()
 
 	if len(os.Args) < 2 {
 		repl(interp)
@@ -111,7 +119,7 @@ func repl(interp *interpreter.Interpreter) {
 			if isExpr {
 				defer func() {
 					if r := recover(); r != nil {
-						fmt.Printf("Error: %v\n", r)
+						fmt.Print(formatError(interp, r))
 					}
 				}()
 				val := interp.EvalExpr(s, nil)
@@ -126,7 +134,7 @@ func repl(interp *interpreter.Interpreter) {
 
 		defer func() {
 			if r := recover(); r != nil {
-				fmt.Printf("Error: %v\n", r)
+				fmt.Print(formatError(interp, r))
 			}
 		}()
 		interp.RunLines(buffer, nil, 1)
@@ -134,6 +142,24 @@ func repl(interp *interpreter.Interpreter) {
 		buffer = []string{}
 		braceDepth = 0
 	}
+}
+
+func formatError(interp *interpreter.Interpreter, err interface{}) string {
+	message := fmt.Sprintf("Error: %v\n", err)
+	if interp != nil {
+		if interp.CurrentLine > 0 {
+			message += fmt.Sprintf("  at line %d\n", interp.CurrentLine)
+		}
+		if len(interp.CallStack) > 0 {
+			message += "Stack trace:\n"
+			for i := len(interp.CallStack) - 1; i >= 0; i-- {
+				frame := interp.CallStack[i]
+				message += fmt.Sprintf("  at %s:%d\n", frame.Name, frame.Line)
+			}
+		}
+	}
+	message += string(debug.Stack())
+	return message
 }
 
 func startsWithSkipKeyword(s string) bool {
